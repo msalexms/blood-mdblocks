@@ -1,0 +1,153 @@
+/// Small things about text: ids of headings, bare addresses, entities and names of emoji.
+namespace mdblocks
+
+/// Whether `c` is a letter or a digit of some language, near enough for an id.
+priv fn is_word(c: u32) -> bool {
+    if c < 128u32 { return std.text.is_ascii_alnum(c.to_u8()) }
+    if c < 0xC0u32 { return c == 0xAAu32 || c == 0xB5u32 || c == 0xBAu32 }
+    if c == 0xD7u32 || c == 0xF7u32 { return false }
+    // Punctuation, arrows, boxes and symbols; the punctuation of CJK; and emoji.
+    !(c >= 0x2000u32 && c < 0x2C00u32) && !(c >= 0x3000u32 && c < 0x3004u32) && !(c >= 0x3008u32 && c < 0x3021u32) && !(c >= 0xFE00u32 && c < 0xFE70u32) && !(c >= 0xFF00u32 && c < 0xFF10u32) && c < 0x1F000u32
+}
+
+/// The id that GitHub gives to a heading.
+pub fn slug(title: str) -> str {
+    let out: str = ""
+    for c: u32 in title.trim().chars() {
+        if c == 32u32 { out.push("-") } else if c == 45u32 || c == 95u32 || is_word(c) { out.push(std.text.from_scalar(c)) }
+    }
+    std.text.lower(out)
+}
+
+priv fn hex_of(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let low: u8 = std.text.ascii_lower(b)
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10u8) } else { .None }
+}
+
+/// `%20` and the like as what they are.
+pub fn percent_decode(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2u64 < text.len() {
+            if hex_of(text.byte(i + 1u64)) is .Some(a) {
+                if hex_of(text.byte(i + 2u64)) is .Some(b) {
+                    out.push(a * 16u8 + b)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(text.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn count_byte(text: str, b: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..text.len() { if text.byte(i) == b { n += 1u64 } }
+    n
+}
+
+/// The first bare web address in `text`: where it starts and its length.
+pub fn find_url(text: str) -> Option<(u64, u64)> {
+    let from: u64 = 0u64
+    while std.text.find_sub_in(text, from, text.len(), "http") is .Some(at) {
+        from = at + 4u64
+        let head: u64 = if text.matches_at(at, "https://") { 8u64 } else if text.matches_at(at, "http://") { 7u64 } else { 0u64 }
+        if head == 0u64 || at + head >= text.len() || (at > 0u64 && (std.text.is_ascii_alnum(text.byte(at - 1u64)) || text.byte(at - 1u64) >= 128u8)) { continue }
+        let first: u8 = text.byte(at + head)
+        if !(std.text.is_ascii_alnum(first) || first >= 128u8 || first == '[') { continue }
+        let end: u64 = at + head
+        while end < text.len() && text.byte(end) > ' ' && text.byte(end) != '<' && text.byte(end) != '>' && text.byte(end) != '"' && text.byte(end) != '`' { end += 1u64 }
+        while end > at + head {
+            let c: u8 = text.byte(end - 1u64)
+            let url: str = text[at..end].clone()
+            if !(".,;:!?'*_".contains(std.text.from_scalar(c.to_u32()))) && !(c == ')' && count_byte(url, ')') > count_byte(url, '(')) { break }
+            end -= 1u64
+        }
+        return .Some((at, end - at))
+    }
+    .None
+}
+
+priv const ENTITIES: [(str, str); 17] = [
+    ("nbsp", "\u{a0}"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("amp", "&"), ("copy", "\u{a9}"), ("reg", "\u{ae}"), ("trade", "\u{2122}"),
+    ("middot", "\u{b7}"), ("bull", "\u{2022}"), ("mdash", "\u{2014}"), ("ndash", "\u{2013}"), ("hellip", "\u{2026}"), ("rarr", "\u{2192}"), ("larr", "\u{2190}"), ("times", "\u{d7}"),
+]
+
+/// The entities of HTML that are common in text, and the ones with a number.
+priv fn entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out: str = ""
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) != '&' {
+            i += 1u64
+            continue
+        }
+        let is_one: Option<str> = .None
+        let end: u64 = i + 1u64
+        while end < text.len() && end < i + 10u64 && text.byte(end) != ';' { end += 1u64 }
+        if end < text.len() && text.byte(end) == ';' && end > i + 1u64 {
+            let name: str = text[i + 1u64..end].clone()
+            for one in ENTITIES { if one.0 == name { is_one = .Some(one.1.clone()) } }
+            if name.starts_with("#") {
+                let hex: bool = name.starts_with("#x") || name.starts_with("#X")
+                let n: u32 = 0u32
+                for k in (if hex { 2u64 } else { 1u64 })..name.len() {
+                    match hex_of(name.byte(k)) {
+                        .Some(d) => if n < 0x110000u32 { n = n * (if hex { 16u32 } else { 10u32 }) + d.to_u32() },
+                        .None => n = 0x110000u32,
+                    }
+                }
+                if n > 0u32 && n < 0x110000u32 && !(n >= 0xD800u32 && n < 0xE000u32) { is_one = .Some(std.text.from_scalar(n)) }
+            }
+        }
+        if is_one is .Some(c) {
+            out.push(text[done..i])
+            out.push(c)
+            i = end + 1u64
+            done = i
+        } else { i += 1u64 }
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+priv const EMOJI: [(str, str); 35] = [
+    ("warning", "\u{26a0}"), ("white_check_mark", "\u{2705}"), ("heavy_check_mark", "\u{2714}"), ("x", "\u{274c}"), ("rocket", "\u{1f680}"),
+    ("star", "\u{2b50}"), ("sparkles", "\u{2728}"), ("fire", "\u{1f525}"), ("bug", "\u{1f41b}"), ("bulb", "\u{1f4a1}"),
+    ("memo", "\u{1f4dd}"), ("book", "\u{1f4d6}"), ("lock", "\u{1f512}"), ("key", "\u{1f511}"), ("gear", "\u{2699}"),
+    ("wrench", "\u{1f527}"), ("hammer", "\u{1f528}"), ("package", "\u{1f4e6}"), ("tada", "\u{1f389}"), ("heart", "\u{2764}"),
+    ("information_source", "\u{2139}"), ("construction", "\u{1f6a7}"), ("zap", "\u{26a1}"), ("eyes", "\u{1f440}"), ("link", "\u{1f517}"),
+    ("rotating_light", "\u{1f6a8}"), ("pushpin", "\u{1f4cc}"), ("no_entry", "\u{26d4}"), ("question", "\u{2753}"), ("exclamation", "\u{2757}"),
+    ("computer", "\u{1f4bb}"), ("folder", "\u{1f4c1}"), ("+1", "\u{1f44d}"), ("arrow_right", "\u{27a1}"), ("point_right", "\u{1f449}"),
+]
+
+/// `:rocket:` and other common names as the emoji they are.
+priv fn emoji(text: str) -> str {
+    let out: str = ""
+    let done: u64 = 0u64
+    let from: u64 = 0u64
+    while std.text.find_sub_in(text, from, text.len(), ":") is .Some(at) {
+        from = at + 1u64
+        let .Some(end) = std.text.find_sub_in(text, from, text.len(), ":") else { break }
+        if end - from > 20u64 { continue }
+        for one in EMOJI {
+            if one.0.len() == end - from && text.matches_at(from, one.0) {
+                out.push(text[done..at])
+                out.push(one.1)
+                from = end + 1u64
+                done = from
+                break
+            }
+        }
+    }
+    out.push(text[done..text.len()])
+    out
+}

@@ -1,0 +1,197 @@
+/// Markdown as a flat list of blocks, for programs that draw it themselves.
+///
+/// `parse` gives a `Doc`: one `Item` for each paragraph, heading, row of a table, piece of code,
+/// picture or line across, from top to bottom. What is around an item (lists, quotes, folds) is
+/// already worked out as its margin, its marker and its bars, so a view only has to lay out the
+/// items it shows. Every item says where it is in the source.
+namespace mdblocks
+
+/// Bits of `Run.style`.
+pub const BOLD: u32 = 1u32
+pub const ITALIC: u32 = 2u32
+pub const STRIKE: u32 = 4u32
+pub const CODE: u32 = 8u32
+pub const LINK: u32 = 16u32
+pub const SUP: u32 = 32u32
+pub const SUB: u32 = 64u32
+pub const MATH: u32 = 128u32
+pub const UNDERLINE: u32 = 256u32
+pub const MARK: u32 = 512u32
+
+/// Text with the same look, up to the byte `end` of `Inline.text`; it starts where the one before
+/// it ends.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub end: u64
+    pub style: u32
+    /// 0 without a link; otherwise it is `Inline.links[link - 1]`.
+    pub link: u64
+}
+
+/// A paragraph, a heading or a cell. A `\n` in `text` is a line break that must be kept.
+@derive(Eq, Show)
+pub struct Inline {
+    pub text: str = ""
+    pub runs: Vec<Run> = []
+    pub links: Vec<str> = []
+}
+
+/// What kind of alert a quote is.
+@derive(Copy, Eq, Show)
+pub enum Tint { Plain, Note, Tip, Important, Warning, Caution }
+
+/// What goes at the left of an item, in its margin.
+@derive(Eq, Show)
+pub enum Marker {
+    None
+    /// A bullet or a number; empty for what opens a fold.
+    Text { text: str }
+    /// A box to tick. `at` is the byte of its `[` in the source: see `toggle_task`.
+    Task { done: bool, at: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+@derive(Eq, Show)
+pub enum Kind {
+    /// `level` is 1 to 6 for a heading and 0 for a paragraph.
+    Text { inline: Inline, level: u64 }
+    /// `lang` is the first word after the fence, or empty.
+    Code { lang: str, text: str }
+    /// A row of `Doc.tables[table]`. `odd` alternates, for a striped table.
+    Row { table: u64, cells: Vec<Inline>, header: bool, odd: bool }
+    /// A picture that is not on the web; those are links instead, because fetching one tells its
+    /// server who is reading. `width` is the one asked for in HTML.
+    Picture { src: str, alt: str, link: str, width: Option<u64> }
+    Rule
+}
+
+/// The bar at the left of a quote. Consecutive items with the same `quote` share one.
+@derive(Copy, Eq, Show)
+pub struct Bar {
+    /// From the left, in ems.
+    pub x: f32
+    pub quote: u64
+    pub tint: Tint
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub kind: Kind
+    /// The left margin and the space above, in ems.
+    pub indent: f32
+    pub gap: f32
+    pub marker: Marker
+    pub bars: Vec<Bar>
+    pub centred: bool
+    /// The fold it is in: hidden while that one, or one around it, is closed.
+    pub fold: Option<u64>
+    /// The fold that a click on this item opens and closes.
+    pub opens: Option<u64>
+    /// Where it is in the source, in bytes.
+    pub src: u64
+}
+
+@derive(Eq, Show)
+pub struct Table {
+    pub aligns: Vec<Align>
+    /// The longest text of each column and its longest word, to choose widths without laying
+    /// out every row.
+    pub longest: Vec<Inline>
+    pub word: Vec<str>
+}
+
+/// A `<details>`.
+@derive(Copy, Eq, Show)
+pub struct Fold { pub open: bool, pub parent: Option<u64> }
+
+/// A place that a link can go to, without its `#`.
+@derive(Eq, Show)
+pub struct Anchor { pub name: str, pub item: u64 }
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub items: Vec<Item> = []
+    pub tables: Vec<Table> = []
+    pub folds: Vec<Fold> = []
+    pub anchors: Vec<Anchor> = []
+}
+
+/// Whether item `i` is inside a closed fold.
+pub fn Doc.is_hidden(d: Doc, i: u64) -> bool {
+    let at: Option<u64> = d.items[i].fold
+    while at is .Some(f) {
+        if !d.folds[f].open { return true }
+        at = d.folds[f].parent
+    }
+    false
+}
+
+/// Opens every fold around item `i`, and says whether one was closed.
+pub fn Doc.reveal(mut d: Doc, i: u64) -> bool {
+    let changed: bool = false
+    let at: Option<u64> = d.items[i].fold
+    while at is .Some(f) {
+        if !d.folds[f].open {
+            d.folds[f].open = true
+            changed = true
+        }
+        at = d.folds[f].parent
+    }
+    changed
+}
+
+/// The item that the link `name` goes to: a heading by its id as in GitHub, a note as `fn:name`,
+/// or the id of an HTML tag. A `#` in front and `%20` are understood.
+pub fn Doc.find_anchor(d: Doc, name: str) -> Option<u64> {
+    let want: str = percent_decode(if name.starts_with("#") { name[1u64..name.len()].clone() } else { name.clone() })
+    let low: str = std.text.lower(want)
+    for one in d.anchors { if one.name == want { return .Some(one.item) } }
+    for one in d.anchors { if one.name == low { return .Some(one.item) } }
+    .None
+}
+
+/// The item that shows the byte `at` of the source.
+pub fn Doc.item_at(d: Doc, at: u64) -> u64 {
+    let best: u64 = 0u64
+    for i in 0u64..d.items.len() { if d.items[i].src <= at && d.items[i].src >= d.items[best].src { best = i } }
+    best
+}
+
+/// `source` with the box at byte `at` ticked, or cleared if it was. Without a box there, the same.
+pub fn toggle_task(source: str, at: u64) -> str {
+    if at + 3u64 > source.len() || source.byte(at) != '[' || source.byte(at + 2u64) != ']' { return source.clone() }
+    let now: str = if source.byte(at + 1u64) == ' ' { "x" } else { " " }
+    "${source[0u64..at + 1u64]}$now${source[at + 2u64..source.len()]}"
+}
+
+/// Whether `url` is on the web, or data inside the link itself.
+pub fn is_web(url: str) -> bool {
+    let u: str = std.text.ascii_lower_str(url.trim())
+    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("//") || u.starts_with("data:")
+}
+
+/// GitHub Flavored Markdown to blocks. Besides it, these are understood: front matter, footnotes,
+/// alerts, `$math$` (as its source), definition lists, `:emoji:` names, ids of headings as
+/// `{#id}`, and the HTML that people use in their readmes. It never fails: what isn't
+/// understood stays as text.
+pub fn parse(source: str) -> Doc {
+    let b: Builder = Builder {}
+    let ready: Ready = take_apart(source)
+    if ready.front is .Some(yaml) { code_item(mut b, "yaml", yaml, 0u64) }
+    for one in ready.notes { b.defined.push(one.name.clone()) }
+    add_blocks(mut b, ready.text, .None)
+    for one in ready.notes {
+        let n: u64 = note_number(mut b, one.name)
+        b.doc.anchors.push(Anchor { name: "fn:${one.name}", item: b.doc.items.len() })
+        b.marker = .Text { text: "$n." }
+        b.stack.push(.Item)
+        add_blocks(mut b, one.text, .Some(one.src))
+        flush(mut b, 0.8f32)
+        b.marker = .None
+        let _ = b.stack.try_remove(b.stack.len() - 1u64)
+    }
+    flush(mut b, 0.75f32)
+    b.doc
+}

@@ -1,0 +1,253 @@
+/// What CommonMark doesn't have and has to be found before parsing it: front matter, footnotes and math.
+namespace mdblocks
+
+priv struct Note { name: str, text: str, src: u64 }
+
+priv struct Ready {
+    front: Option<str> = .None
+    notes: Vec<Note> = []
+    /// The source with spaces instead of what was taken out, so that the rest stays in its place.
+    text: str = ""
+}
+
+priv fn blank(text: str) -> str {
+    let out: str = ""
+    for i in 0u64..text.len() { out.push(if text.byte(i) == '\n' { "\n" } else { " " }) }
+    out
+}
+
+/// How many spaces a line starts with; a tab is four.
+priv fn margin(line: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..line.len() {
+        if line.byte(i) == ' ' { n += 1u64 } else if line.byte(i) == '\t' { n += 4u64 } else { break }
+    }
+    n
+}
+
+/// `line` without up to four spaces of margin.
+priv fn dedent(line: str) -> str {
+    if line.starts_with("\t") { return line[1u64..line.len()].clone() }
+    let n: u64 = 0u64
+    while n < 4u64 && n < line.len() && line.byte(n) == ' ' { n += 1u64 }
+    line[n..line.len()].clone()
+}
+
+/// The fence that `line` opens: its character and how many.
+priv fn fence_of(line: str) -> (u8, u64) {
+    let t: str = line.trim_start().clone()
+    if t.is_empty() || margin(line) > 3u64 { return (0u8, 0u64) }
+    let c: u8 = t.byte(0u64)
+    if c != '`' && c != '~' { return (0u8, 0u64) }
+    let n: u64 = 0u64
+    while n < t.len() && t.byte(n) == c { n += 1u64 }
+    if n < 3u64 { (0u8, 0u64) } else { (c, n) }
+}
+
+/// The name and the rest of `[^name]: rest`.
+priv fn note_start(line: str) -> Option<(str, str)> {
+    if margin(line) > 3u64 { return .None }
+    let t: str = line.trim_start().clone()
+    if !t.starts_with("[^") { return .None }
+    let .Some(end) = std.text.find_sub_in(t, 2u64, t.len(), "]:") else { return .None }
+    let name: str = t[2u64..end].clone()
+    if name.is_empty() || name.contains(" ") || name.contains("]") { return .None }
+    .Some((name, t[end + 2u64..t.len()].trim_start().clone()))
+}
+
+priv fn take_apart(source: str) -> Ready {
+    let out: Ready = Ready {}
+    let has_front: bool = source.starts_with("---\n") || source.starts_with("---\r\n")
+    if !has_front && !source.contains("[^") {
+        out.text = source.clone()
+        return out
+    }
+    let lines: Vec<str> = []
+    for one in source.split("\n") { lines.push(one.clone()) }
+    let i: u64 = 0u64
+    let at: u64 = 0u64
+    if has_front {
+        let end: u64 = 1u64
+        while end < lines.len() && lines[end].trim_end() != "---" && lines[end].trim_end() != "..." { end += 1u64 }
+        // Two lines with nothing between them, or after an empty one, are only lines across.
+        if end < lines.len() && end > 1u64 && !lines[1u64].trim().is_empty() {
+            let yaml: Vec<str> = []
+            for n in 1u64..end { yaml.push(lines[n].trim_end().clone()) }
+            out.front = .Some(std.text.join(yaml, "\n"))
+            while i <= end {
+                out.text.push(blank(lines[i]))
+                if i + 1u64 < lines.len() { out.text.push("\n") }
+                at += lines[i].len() + 1u64
+                i += 1u64
+            }
+        }
+    }
+    let fence: (u8, u64) = (0u8, 0u64)
+    while i < lines.len() {
+        let here: (u8, u64) = fence_of(lines[i])
+        if fence.1 > 0u64 {
+            if here.0 == fence.0 && here.1 >= fence.1 { fence = (0u8, 0u64) }
+        } else if here.1 > 0u64 { fence = here }
+        let start: Option<(str, str)> = if fence.1 > 0u64 || here.1 > 0u64 { .None } else { note_start(lines[i]) }
+        if start is .Some(note) {
+            let src: u64 = at
+            let text: Vec<str> = [note.1.clone()]
+            let last: u64 = i
+            let n: u64 = i + 1u64
+            // Its next lines, and the paragraphs after an empty line that have a margin.
+            while n < lines.len() {
+                let empty: bool = lines[n].trim().is_empty()
+                if !empty && margin(lines[n]) < 4u64 && (n != last + 1u64 || note_start(lines[n]).is_some() || fence_of(lines[n]).1 > 0u64 || lines[n].starts_with("#")) { break }
+                if !empty { last = n }
+                n += 1u64
+            }
+            for k in i + 1u64..last + 1u64 { text.push(dedent(lines[k])) }
+            out.notes.push(Note { name: note.0.clone(), text: std.text.join(text, "\n"), src })
+            while i <= last {
+                out.text.push(blank(lines[i]))
+                if i + 1u64 < lines.len() { out.text.push("\n") }
+                at += lines[i].len() + 1u64
+                i += 1u64
+            }
+            continue
+        }
+        out.text.push(lines[i])
+        if i + 1u64 < lines.len() { out.text.push("\n") }
+        at += lines[i].len() + 1u64
+        i += 1u64
+    }
+    out
+}
+
+/// Something inside a paragraph that Markdown must not look into. While it is parsed there is one
+/// character of the private plane 16 in its place.
+priv struct Hole {
+    /// `$`, `$$` or the name of a note after `^`.
+    kind: str
+    text: str
+    raw: str
+}
+
+priv const HOLE: u32 = 0x10F000u32
+priv const HOLES: u64 = 4000u64
+
+/// The end of the code that starts at `at`, or the end of its marks when it doesn't close.
+priv fn skip_code(text: str, at: u64) -> u64 {
+    let n: u64 = at
+    while n < text.len() && text.byte(n) == '`' { n += 1u64 }
+    let count: u64 = n - at
+    let from: u64 = n
+    while from < text.len() {
+        if text.byte(from) != '`' {
+            from += 1u64
+            continue
+        }
+        let end: u64 = from
+        while end < text.len() && text.byte(end) == '`' { end += 1u64 }
+        if end - from == count { return end }
+        from = end
+    }
+    n
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Where the `$` or `$$` that closes the one before `from` is.
+priv fn math_end(text: str, from: u64, double: bool) -> Option<u64> {
+    let i: u64 = from
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if c == '`' {
+            i = skip_code(text, i)
+            continue
+        }
+        if c == '$' {
+            let pair: bool = i + 1u64 < text.len() && text.byte(i + 1u64) == '$'
+            if double && pair { return if i > from { .Some(i) } else { .None } }
+            if !double {
+                let digit: bool = i + 1u64 < text.len() && std.text.is_ascii_digit(text.byte(i + 1u64))
+                if pair || i == from { return .None }
+                if !is_space(text.byte(i - 1u64)) && !digit { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// `text` with a hole for each formula and each call to a note in `defined`.
+priv fn dig(text: str, defined: Vec<str>, mut holes: Vec<Hole>) -> str {
+    if !text.contains("$$") && !text.contains("[^") { return text.clone() }
+    let out: str = ""
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() && holes.len() < HOLES {
+        let c: u8 = text.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if c == '`' {
+            i = skip_code(text, i)
+            continue
+        }
+        let found: Option<(Hole, u64)> = .None
+        if c == '$' {
+            let double: bool = i + 1u64 < text.len() && text.byte(i + 1u64) == '$'
+            let from: u64 = i + if double { 2u64 } else { 1u64 }
+            if from < text.len() && (double || !is_space(text.byte(from))) {
+                if math_end(text, from, double) is .Some(end) {
+                    let after: u64 = end + from - i
+                    found = .Some((Hole { kind: if double { "$$$$" } else { "$$" }, text: text[from..end].clone(), raw: text[i..after].clone() }, after))
+                }
+            }
+        } else if c == '[' && i + 2u64 < text.len() && text.byte(i + 1u64) == '^' {
+            if std.text.find_sub_in(text, i, text.len(), "]") is .Some(end) {
+                let name: str = text[i + 2u64..end].clone()
+                if defined.contains(name) { found = .Some((Hole { kind: "^", text: name.clone(), raw: text[i..end + 1u64].clone() }, end + 1u64)) }
+            }
+        }
+        match move found {
+            .Some((hole, after)) => {
+                out.push(text[done..i])
+                out.push(std.text.from_scalar(HOLE + holes.len().to_u32()))
+                holes.push(move hole)
+                i = after
+                done = after
+            }
+            .None => i += 1u64,
+        }
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// The number of the hole whose character is at `i`.
+priv fn hole_at(text: str, i: u64, holes: Vec<Hole>) -> Option<u64> {
+    if text.byte(i) != 0xF4u8 || i + 4u64 > text.len() { return .None }
+    let c: u32 = 0u32
+    for one: u32 in text[i..i + 4u64].chars() { c = one }
+    if c < HOLE || (c - HOLE).to_u64() >= holes.len() { .None } else { .Some((c - HOLE).to_u64()) }
+}
+
+/// `text` as it was in the source, for what is not shown as text: an address, code or a tag.
+priv fn fill(text: str, holes: Vec<Hole>) -> str {
+    if holes.is_empty() { return text.clone() }
+    let out: str = ""
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if hole_at(text, i, holes) is .Some(n) {
+            out.push(text[done..i])
+            out.push(holes[n].raw)
+            i += 4u64
+            done = i
+        } else { i += 1u64 }
+    }
+    out.push(text[done..text.len()])
+    out
+}

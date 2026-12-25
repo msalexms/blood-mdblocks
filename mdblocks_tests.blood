@@ -1,0 +1,199 @@
+/// What the documents people write become.
+namespace mdblocks
+
+/// A document in few letters: one line for each item.
+priv fn sketch(d: Doc) -> str {
+    let out: str = ""
+    for i in 0u64..d.items.len() {
+        let it: view Item = d.items[i]
+        for bar in it.bars { out.push("|") }
+        match it.marker { .None => {}, .Text { text } => out.push("($text)"), .Task { done, .. } => out.push(if done { "[x]" } else { "[ ]" }) }
+        match it.kind {
+            .Text { inline, level } => {
+                if level > 0u64 { out.push("h$level ") }
+                out.push(marked(inline))
+            }
+            .Code { lang, text } => out.push("code/$lang/$text"),
+            .Row { cells, header, .. } => {
+                out.push(if header { "head" } else { "row" })
+                for c in cells { out.push("/${marked(c)}") }
+            }
+            .Picture { src, alt, link, .. } => out.push("pic/$src/$alt/$link"),
+            .Rule => out.push("----"),
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn marked(i: Inline) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    for r in i.runs {
+        let text: str = i.text[at..r.end].clone()
+        at = r.end
+        let link: str = if r.link > 0u64 { "=${i.links[r.link - 1u64]}" } else { "" }
+        out.push(if r.style == 0u32 { text } else { "<${r.style}:$text$link>" })
+    }
+    out
+}
+
+priv fn shows(source: str, want: str) {
+    let got: str = sketch(parse(source))
+    assert got == want
+}
+
+test "paragraphs, headings, styles and links" {
+    shows("# Title\n\nSome *it* **bold** ~~no~~ `code`\nand [a **link**](x.md \"t\").\n\n---\n", "h1 <1:Title>\nSome <2:it> <1:bold> <4:no> <8:code> and <16:a =x.md><17:link=x.md>.\n----\n")
+    shows("hard  \nbreak and https://a.b/c_(d). end", "hard\nbreak and <16:https://a.b/c_(d)=https://a.b/c_(d)>. end\n")
+    shows("me@b.co <x@y.zz>", "<16:me@b.co=mailto:me@b.co> <16:x@y.zz=mailto:x@y.zz>\n")
+}
+
+test "lists keep their numbers, their depth and their space" {
+    let d: Doc = parse("3. three\n4. four\n   - in\n     - deeper\n\nafter")
+    assert sketch(d) == "(3.)three\n(4.)four\n(\u{25e6})in\n(\u{25aa})deeper\nafter\n"
+    assert d.items[1u64].indent == 1.7f32 && d.items[2u64].indent == 3.4f32 && d.items[1u64].gap == 0.28f32 && d.items[4u64].indent == 0.0f32
+    let loose: Doc = parse("- a\n\n- b\n\n  more\n-\n")
+    assert sketch(loose) == "(\u{2022})a\n(\u{2022})b\nmore\n(\u{2022})\n"
+    assert loose.items[1u64].gap == 0.8f32 && loose.items[2u64].indent == 1.7f32
+}
+
+test "boxes are found in the source and ticked there" {
+    let text: str = "text\n\n- [ ] one\n- [x] two\n  1. [ ] three\n"
+    let d: Doc = parse(text)
+    assert sketch(d) == "text\n[ ]one\n[x]two\n[ ]three\n"
+    let at: Vec<u64> = []
+    for it in d.items { if it.marker is .Task { at: n, .. } { at.push(n) } }
+    assert at.len() == 3u64
+    assert toggle_task(text, at[0u64]) == "text\n\n- [x] one\n- [x] two\n  1. [ ] three\n"
+    assert toggle_task(text, at[1u64]) == "text\n\n- [ ] one\n- [ ] two\n  1. [ ] three\n"
+    assert toggle_task(text, at[2u64]) == "text\n\n- [ ] one\n- [x] two\n  1. [x] three\n"
+    assert toggle_task(text, 0u64) == text && toggle_task(text, 9000u64) == text
+}
+
+test "quotes and alerts" {
+    let d: Doc = parse("> one\n> > two\n\n> [!WARNING]\n> Take *care*\n\n> [!NOTE]\n\n> [!OTHER]\n")
+    assert sketch(d) == "|one\n||two\n|<1:Warning>\n|Take <2:care>\n|<1:Note>\n|[!OTHER]\n"
+    assert d.items[2u64].bars[0u64].tint == Tint.Warning && d.items[3u64].bars[0u64] == d.items[2u64].bars[0u64]
+    assert d.items[5u64].bars[0u64].tint == Tint.Plain && d.items[1u64].bars[1u64].x == 1.1f32
+}
+
+test "code in fences and without them, and long code in parts" {
+    shows("```rust ignore\nlet a = 1\n\n```\n\n    plain\n", "code/rust/let a = 1\ncode//plain\n")
+    let long: str = "```\n"
+    for i in 0u64..900u64 { long.push("line $i\n") }
+    long.push("```\n")
+    let d: Doc = parse(long)
+    assert d.items.len() == 3u64 && d.items[1u64].gap == 0.0f32
+    assert d.items[1u64].kind is .Code { text, .. } && text.starts_with("line 400\n") && text.ends_with("line 799")
+}
+
+test "tables" {
+    let d: Doc = parse("| Name | N |\n|:-:|--:|\n| a \\| `b` | 1 |\n| only |\n| ![i](p.png) | $$x$$ |\n")
+    assert sketch(d) == "head/<1:Name>/<1:N>\nrow/a | <8:b>/1\nrow/only/\nrow/<16:\u{25a3} i=p.png>/<128:x>\n"
+    assert d.tables[0u64].aligns[0u64] == Align.Center && d.tables[0u64].aligns[1u64] == Align.Right
+    assert d.tables[0u64].longest[0u64].text == "a | b" && d.tables[0u64].word[0u64] == "Name"
+}
+
+test "pictures of the disk are blocks and the ones of the web are links" {
+    shows("see ![a cat](img/cat.png) here", "see\npic/img/cat.png/a cat/\nhere\n")
+    shows("[![ci](https://x.y/b.svg)](https://x.y)", "<16:\u{25a3} ci=https://x.y>\n")
+    let d: Doc = parse("<p align=\"center\"><a href='z'><img src=\"a.png\" width=\"120px\" alt=\"A &amp; B\"></a></p>\n")
+    assert sketch(d) == "pic/a.png/A & B/z\n" && d.items[0u64].centred
+    assert d.items[0u64].kind is .Picture { width: .Some(w), .. } && w == 120u64
+}
+
+test "the HTML of the readmes" {
+    shows("H<sub>2</sub>O <kbd>Ctrl</kbd> <b>x</b><br>y <!-- no --> z", "H<64:2>O <8:Ctrl> <1:x>\ny  z\n")
+    let d: Doc = parse("<h1 align=\"center\" id=\"top\">Big</h1>\n\n<div align=\"center\">\n\nin **md**\n\n</div>\n\nout\n")
+    assert sketch(d) == "h1 <1:Big>\nin <1:md>\nout\n"
+    assert d.items[0u64].centred && d.items[1u64].centred && !d.items[2u64].centred && d.find_anchor("#top") == .Some(0u64)
+}
+
+test "folds hide what they have, and a link opens them" {
+    let d: Doc = parse("<details>\n<summary>More</summary>\n\nhidden\n\n<details open><summary></summary>\n\n## Deep\n\n</details>\n</details>\n\nshown\n")
+    assert sketch(d) == "()<1:More>\nhidden\n()<1:Details>\nh2 <1:Deep>\nshown\n"
+    assert d.items[0u64].opens == .Some(0u64) && !d.is_hidden(0u64) && d.is_hidden(1u64) && d.is_hidden(3u64) && !d.is_hidden(4u64)
+    assert d.reveal(3u64) && !d.is_hidden(3u64) && !d.reveal(3u64)
+}
+
+test "ids as in GitHub, and one's own" {
+    let d: Doc = parse("# Año nuevo, vida nueva!\n\n# A b\n\n# A b\n\n## Other {#mine}\n")
+    assert d.find_anchor("a\u{f1}o-nuevo-vida-nueva") == .Some(0u64) && d.find_anchor("#a%C3%B1o-nuevo-vida-nueva") == .Some(0u64)
+    assert d.find_anchor("a-b") == .Some(1u64) && d.find_anchor("a-b-1") == .Some(2u64) && d.find_anchor("mine") == .Some(3u64) && d.find_anchor("no").is_none()
+    assert sketch(d).contains("h2 <1:Other>\n")
+}
+
+test "front matter is code, and a line across is not front matter" {
+    let d: Doc = parse("---\ntitle: x\nn: 1\n---\n\n# T\n")
+    assert sketch(d) == "code/yaml/title: x\nn: 1\nh1 <1:T>\n" && d.items[1u64].src == 23u64
+    shows("---\n\ntext\n\n---\n", "----\ntext\n----\n")
+}
+
+test "notes go to the end with their number" {
+    let d: Doc = parse("One[^b] two[^a] **three[^b]** [^none]\n\n[^a]: The *first*.\n[^b]: The other,\n    longer.\n\n    With two parts.\n\nEnd\n\n```\n[^a]: code\n```\n")
+    assert sketch(d) == "One<48:1=#fn:b> two<48:2=#fn:a> <1:three><49:1=#fn:b> [^none]\nEnd\ncode//[^a]: code\n(2.)The <2:first>.\n(1.)The other, longer.\nWith two parts.\n"
+    assert d.find_anchor("#fn:b") == .Some(4u64) && d.items[5u64].indent == 1.7f32
+}
+
+test "math is shown as it was written" {
+    shows("a $$x_1 * y_2$$ b \\$$5 and $$6, `$$z$$`", "a <128:x_1 * y_2> b $$5 and $$6, <8:$$z$$>\n")
+    let d: Doc = parse("so\n$$$$\nE = mc^2\n$$$$\nyes")
+    assert sketch(d) == "so\n<128:E = mc^2>\nyes\n" && d.items[1u64].centred && !d.items[2u64].centred
+}
+
+test "definitions" {
+    let d: Doc = parse("Term\n: What it is\n: Or *this*\n")
+    assert sketch(d) == "<1:Term>\nWhat it is\nOr <2:this>\n" && d.items[1u64].indent == 1.7f32 && d.items[2u64].indent == 1.7f32
+}
+
+test "emoji and entities" {
+    shows("go :rocket: at 10:30:00 &copy; `:x:`", "go \u{1f680} at 10:30:00 \u{a9} <8::x:>\n")
+}
+
+test "each item says where it is, also with Windows line ends" {
+    let text: str = "# T\r\n\r\npara\r\n\r\n- [ ] do\r\n"
+    let d: Doc = parse(text)
+    assert d.items[1u64].src == 7u64 && d.item_at(8u64) == 1u64 && d.item_at(0u64) == 0u64
+    assert d.items[2u64].marker is .Task { at, .. } && toggle_task(text, at) == "# T\r\n\r\npara\r\n\r\n- [x] do\r\n"
+}
+
+test "nothing breaks it" {
+    let bits: [str; 22] = ["$$", "$$$$", "[^a]", "[^a]: ", "\n", "\n\n", "> ", "- ", "- [ ] ", "```", "|a|b|\n|-|-|\n", "<details>", "</details>", "<summary>", "</summary>", "</p>", "<p align=center>", "</h2>", "\u{1f680}", ": ", "\u{10F000}", "</a>"]
+    let seed: u64 = 7u64
+    for _ in 0u64..400u64 {
+        let text: str = ""
+        for _ in 0u64..24u64 {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            text.push(bits[seed / 65536u64 % 22u64])
+        }
+        let d: Doc = parse(text)
+        for i in 0u64..d.items.len() {
+            let _ = d.is_hidden(i)
+            assert d.items[i].src <= text.len()
+        }
+    }
+}
+
+/// `source` as plain text, with its margins.
+priv fn plain(source: str) -> str {
+    let out = ""
+    let doc = mdblocks.parse(source)
+    for item in doc.items {
+        out.push(std.text.repeat("  ", item.indent.to_u64()))
+        if item.marker is .Text { text } { out.push("$text ") }
+        match item.kind {
+            .Text { inline, .. } => out.push(inline.text)
+            .Code { text, .. } => out.push(text)
+            .Row { cells, .. } => { for cell in cells { out.push("${cell.text}\t") } }
+            .Picture { alt, .. } => out.push("[$alt]")
+            .Rule => out.push("---")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "the example of the readme" {
+    assert plain("# T\n\n1. a\n   - b\n\n|x|y|\n|-|-|\n") == "T\n  1. a\n      \u{25e6} b\nx\ty\t\n"
+}

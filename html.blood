@@ -1,0 +1,181 @@
+/// The tags that people use inside Markdown. The rest are left out, and their text stays.
+namespace mdblocks
+
+/// The end of the tag that starts at `at`, after its `<`; a `>` inside quotes doesn't count.
+priv fn tag_end(html: str, at: u64) -> Option<u64> {
+    if at + 1u64 >= html.len() || !(std.text.is_ascii_alpha(html.byte(at + 1u64)) || html.byte(at + 1u64) == '/') { return .None }
+    let quote: u8 = 0u8
+    for i in at..html.len() {
+        let c: u8 = html.byte(i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' { quote = c } else if c == '>' { return .Some(i) }
+    }
+    .None
+}
+
+/// The value of `name` in the attributes of a tag.
+priv fn attr(attrs: str, name: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(attrs)
+    let from: u64 = 0u64
+    while std.text.find_sub_in(low, from, low.len(), name) is .Some(at) {
+        from = at + name.len()
+        if at == 0u64 || !is_space(low.byte(at - 1u64)) { continue }
+        let i: u64 = from
+        while i < low.len() && is_space(low.byte(i)) { i += 1u64 }
+        if i >= low.len() || low.byte(i) != '=' { continue }
+        i += 1u64
+        while i < low.len() && is_space(low.byte(i)) { i += 1u64 }
+        if i >= low.len() { return .Some("") }
+        let quote: u8 = low.byte(i)
+        let quoted: bool = quote == '"' || quote == '\''
+        if quoted { i += 1u64 }
+        let end: u64 = i
+        while end < low.len() && !(if quoted { low.byte(end) == quote } else { is_space(low.byte(end)) }) { end += 1u64 }
+        return .Some(entities(attrs[i..end].clone()))
+    }
+    .None
+}
+
+/// Whether `name` is one of the words of `list`, which has a space at each side of them.
+priv fn one_of(name: str, list: str) -> bool { !name.is_empty() && list.contains(" $name ") }
+
+priv fn add_html(mut b: Builder, html: str, src: u64) {
+    let block: bool = html.contains("\n") || b.cur.text.is_empty()
+    let at: u64 = 0u64
+    while at < html.len() {
+        let .Some(open) = std.text.find_sub_in(html, at, html.len(), "<") else {
+            add_html_text(mut b, html[at..html.len()].clone(), src)
+            return
+        }
+        add_html_text(mut b, html[at..open].clone(), src)
+        if html.matches_at(open, "<!--") {
+            at = match std.text.find_sub_in(html, open, html.len(), "-->") { .Some(end) => end + 3u64, .None => html.len() }
+            continue
+        }
+        let .Some(end) = tag_end(html, open) else {
+            add_html_text(mut b, html[open..html.len()].clone(), src)
+            return
+        }
+        add_tag(mut b, html[open + 1u64..end].clone(), block, src)
+        at = end + 1u64
+    }
+}
+
+/// Text between tags, where many spaces are one.
+priv fn add_html_text(mut b: Builder, text: str, src: u64) {
+    if text.is_empty() { return }
+    let bare: bool = b.cur.text.is_empty() || b.cur.text.ends_with(" ") || b.cur.text.ends_with("\n")
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if c == 32u32 || (c >= 9u32 && c < 14u32) {
+            if !out.ends_with(" ") && !(out.is_empty() && bare) { out.push(" ") }
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    add_text(mut b, entities(out), 0u32, src)
+}
+
+priv fn add_tag(mut b: Builder, tag: str, block: bool, src: u64) {
+    let close: bool = tag.starts_with("/")
+    let from: u64 = 0u64
+    let to: u64 = tag.len()
+    while from < to && tag.byte(from) == '/' { from += 1u64 }
+    while to > from && tag.byte(to - 1u64) == '/' { to -= 1u64 }
+    let end: u64 = from
+    while end < to && !is_space(tag.byte(end)) { end += 1u64 }
+    let name: str = std.text.ascii_lower_str(tag[from..end].clone())
+    let attrs: str = tag[end..to].clone()
+    if !b.skip.is_empty() && !(close && b.skip == name) { return }
+    if one_of(name, " script style title ") {
+        b.skip = if close { "" } else { name.clone() }
+        return
+    }
+    let gap: f32 = block_gap(b)
+    let style: u32 = if one_of(name, " b strong ") { BOLD } else if one_of(name, " i em cite var ") { ITALIC } else if one_of(name, " s del strike ") { STRIKE } else if one_of(name, " u ins ") { UNDERLINE } else if one_of(name, " code kbd samp tt ") { CODE } else if name == "mark" { MARK } else if name == "sup" { SUP } else if name == "sub" { SUB } else { 0u32 }
+    if style != 0u32 {
+        set_style(mut b, style, !close)
+        return
+    }
+    if name == "br" {
+        add_text(mut b, "\n", 0u32, src)
+    } else if name == "hr" {
+        flush(mut b, gap)
+        add_item(mut b, .Rule, 1.2f32, src)
+    } else if name == "a" {
+        if close {
+            close_link(mut b)
+            return
+        }
+        let id: Option<str> = attr(attrs, "id")
+        if id.is_none() { id = attr(attrs, "name") }
+        if id is .Some(own) { b.doc.anchors.push(Anchor { name: own.clone(), item: b.doc.items.len() }) }
+        // Kept in pairs with `</a>`, also without an address.
+        open_link(mut b, attr(attrs, "href") ?? "")
+    } else if name == "img" {
+        let .Some(url) = attr(attrs, "src") else { return }
+        let width: Option<u64> = .None
+        if attr(attrs, "width") is .Some(w) { width = try { .Some(std.text.parse_u64(w.replace("px", "").trim())?) } catch { _ => .None } }
+        b.image = .Some(Pending { src: url, alt: attr(attrs, "alt") ?? "", width })
+        image_done(mut b, src)
+    } else if block && one_of(name, " p div center tr table ul ol section picture figure figcaption ") {
+        flush(mut b, gap)
+        if !one_of(name, " p div center ") { return }
+        if close {
+            b.centre = b.centre.saturating_sub(1u64)
+        } else if b.centre > 0u64 || name == "center" || (attr(attrs, "align") ?? "").eq_ignore_ascii_case("center") { b.centre += 1u64 }
+    } else if close && one_of(name, " td th ") {
+        add_text(mut b, "    ", 0u32, src)
+    } else if name == "li" {
+        flush(mut b, 0.28f32)
+        if !close { add_text(mut b, "\u{2022}  ", 0u32, src) }
+    } else if one_of(name, " h1 h2 h3 h4 h5 h6 ") {
+        if close {
+            add_heading(mut b, b.cur.text.clone())
+            set_style(mut b, BOLD, false)
+            b.level = 0u64
+            if b.heading_centred { b.centre = b.centre.saturating_sub(1u64) }
+            b.heading_centred = false
+            return
+        }
+        flush(mut b, gap)
+        b.level = (name.byte(1u64) - '0').to_u64()
+        b.heading_id = attr(attrs, "id")
+        set_style(mut b, BOLD, true)
+        if (attr(attrs, "align") ?? "").eq_ignore_ascii_case("center") {
+            b.centre += 1u64
+            b.heading_centred = true
+        }
+    } else if name == "details" {
+        flush(mut b, gap)
+        if close {
+            if b.fold is .Some(f) { b.fold = b.doc.folds[f].parent }
+            return
+        }
+        let open: bool = false
+        for one in std.text.split_whitespace(std.text.ascii_lower_str(attrs)) { if one == "open" || one.starts_with("open=") { open = true } }
+        b.doc.folds.push(Fold { open, parent: b.fold })
+        b.fold = .Some(b.doc.folds.len() - 1u64)
+    } else if name == "summary" {
+        if !close {
+            flush(mut b, gap)
+            b.summary = true
+            set_style(mut b, BOLD, true)
+            return
+        }
+        set_style(mut b, BOLD, false)
+        let inside: Option<u64> = b.fold
+        if b.summary && inside is .Some(f) {
+            // The title is outside of what it opens.
+            b.fold = b.doc.folds[f].parent
+            if b.cur.is_blank() { add_text(mut b, "Details", BOLD, src) }
+            b.marker = .Text { text: "" }
+            b.stack.push(.Indent)
+            flush(mut b, 0.8f32)
+            let _ = b.stack.try_remove(b.stack.len() - 1u64)
+            let n: u64 = b.doc.items.len()
+            if n > 0u64 { b.doc.items[n - 1u64].opens = .Some(f) }
+        }
+        b.fold = inside
+        b.summary = false
+    }
+}

@@ -1,0 +1,507 @@
+/// Puts the blocks together, as the parser of Blood's `md` finds their parts.
+namespace mdblocks
+
+priv enum Container {
+    List { depth: u64 }
+    Item
+    Quote { quote: u64, tint: Tint }
+    Indent
+}
+
+priv struct Pending { src: str, alt: str, width: Option<u64> }
+
+priv struct Builder {
+    doc: Doc = Doc {}
+    cur: Inline = Inline {}
+    cur_src: u64 = 0u64
+    /// How many times each style is on, by its bit.
+    on: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    /// The open links.
+    links: Vec<str> = []
+    stack: Vec<Container> = []
+    marker: Marker = Marker.None
+    level: u64 = 0u64
+    /// Inside a paragraph with space around it.
+    para: bool = false
+    quotes: u64 = 0u64
+    fold: Option<u64> = .None
+    centre: u64 = 0u64
+    in_cell: bool = false
+    heading_id: Option<str> = .None
+    /// The open HTML heading asked to be centred.
+    heading_centred: bool = false
+    slugs: Vec<(str, u64)> = []
+    /// Notes, in the order in which they are numbered, and the ones that exist.
+    notes: Vec<str> = []
+    defined: Vec<str> = []
+    image: Option<Pending> = .None
+    /// The tag whose text is not shown: `script`, `style` or `title`.
+    skip: str = ""
+    summary: bool = false
+}
+
+/// Longer code is given in parts, so that a view can lay out only what it shows.
+priv const CODE_LINES: u64 = 400u64
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+pub fn Inline.is_blank(i: Inline) -> bool { i.text.trim().is_empty() }
+
+priv fn put_run(mut i: Inline, text: str, style: u32, link: str) {
+    if text.is_empty() { return }
+    i.text.push(text)
+    let at: u64 = 0u64
+    if !link.is_empty() {
+        if i.links.is_empty() || i.links[i.links.len() - 1u64] != link { i.links.push(link.clone()) }
+        at = i.links.len()
+    }
+    let end: u64 = i.text.len()
+    let n: u64 = i.runs.len()
+    if n > 0u64 && i.runs[n - 1u64].style == style && i.runs[n - 1u64].link == at { i.runs[n - 1u64].end = end } else { i.runs.push(Run { end, style, link: at }) }
+}
+
+/// Without the spaces at its end.
+priv fn trim_inline(mut i: Inline) {
+    let end: u64 = i.text.trim_end().len()
+    if end == i.text.len() { return }
+    i.text = i.text[0u64..end].clone()
+    while i.runs.len() > 1u64 && i.runs[i.runs.len() - 2u64].end >= end { let _ = i.runs.try_remove(i.runs.len() - 1u64) }
+    let n: u64 = i.runs.len()
+    if n > 0u64 { i.runs[n - 1u64].end = end }
+}
+
+priv fn style_now(b: Builder) -> u32 {
+    let out: u32 = 0u32
+    let bit: u32 = 1u32
+    for n in b.on {
+        if n > 0u64 { out |= bit }
+        bit *= 2u32
+    }
+    out
+}
+
+priv fn set_style(mut b: Builder, style: u32, on: bool) {
+    let i: u64 = 0u64
+    let bit: u32 = 1u32
+    while bit < style {
+        bit *= 2u32
+        i += 1u64
+    }
+    b.on[i] = if on { b.on[i] + 1u64 } else { b.on[i].saturating_sub(1u64) }
+}
+
+/// Text that is shown as it is; the bare addresses in it become links.
+priv fn add_text(mut b: Builder, raw: str, extra: u32, src: u64) {
+    if !b.skip.is_empty() || raw.is_empty() { return }
+    if b.image is .Some(p) {
+        b.image = .Some(Pending { alt: "${p.alt}$raw", src: p.src.clone(), width: p.width })
+        return
+    }
+    let style: u32 = style_now(b) | extra
+    let text: str = raw.clone()
+    if b.cur.text.is_empty() {
+        b.cur_src = src
+        if (style & CODE) == 0u32 {
+            let n: u64 = 0u64
+            while n < text.len() && text.byte(n) == ' ' { n += 1u64 }
+            text = raw[n..raw.len()].clone()
+        }
+    }
+    let link: str = if b.links.is_empty() { "" } else { b.links[b.links.len() - 1u64].clone() }
+    if !link.is_empty() { style |= LINK }
+    if (style & (LINK | CODE | MATH)) != 0u32 {
+        put_run(mut b.cur, text, style, link)
+        return
+    }
+    while find_url(text) is .Some(at) {
+        let url: str = text[at.0..at.0 + at.1].clone()
+        put_run(mut b.cur, text[0u64..at.0].clone(), style, "")
+        put_run(mut b.cur, url, style | LINK, url)
+        text = text[at.0 + at.1..text.len()].clone()
+    }
+    put_run(mut b.cur, text, style, "")
+}
+
+priv fn open_link(mut b: Builder, url: str) { b.links.push(url.clone()) }
+
+priv fn close_link(mut b: Builder) { if !b.links.is_empty() { let _ = b.links.try_remove(b.links.len() - 1u64) } }
+
+priv fn take_inline(mut b: Builder) -> Inline { std.mem.replace(mut b.cur, Inline {}) }
+
+/// Ends the item that was being written, if there is one.
+priv fn flush(mut b: Builder, gap: f32) {
+    if b.cur.is_blank() && !(b.marker is .Task { .. }) {
+        let _ = take_inline(mut b)
+        return
+    }
+    let inline: Inline = take_inline(mut b)
+    trim_inline(mut inline)
+    let level: u64 = b.level
+    let src: u64 = b.cur_src
+    add_item(mut b, .Text { inline: move inline, level }, gap, src)
+}
+
+priv fn add_item(mut b: Builder, move kind: Kind, gap: f32, src: u64) {
+    let indent: f32 = 0.0f32
+    let bars: Vec<Bar> = []
+    for c in b.stack {
+        match c {
+            .List { .. } => {}
+            .Item | .Indent => indent += 1.7f32,
+            .Quote { quote, tint } => {
+                bars.push(Bar { x: indent, quote, tint })
+                indent += 1.1f32
+            }
+        }
+    }
+    let marker: Marker = std.mem.replace(mut b.marker, Marker.None)
+    let first: bool = b.doc.items.is_empty()
+    b.doc.items.push(Item { kind: move kind, indent, gap: if first { 0.0f32 } else { gap }, marker: move marker, bars: move bars, centred: b.centre > 0u64, fold: b.fold, opens: .None, src })
+}
+
+priv fn is_tight(b: Builder) -> bool {
+    if b.para { return false }
+    for c in b.stack { if c is .Item { return true } }
+    false
+}
+
+priv fn block_gap(b: Builder) -> f32 { if is_tight(b) { 0.28f32 } else { 0.8f32 } }
+
+/// The number of the note `name`; the first time, the next one.
+priv fn note_number(mut b: Builder, name: str) -> u64 {
+    for i in 0u64..b.notes.len() { if b.notes[i] == name { return i + 1u64 } }
+    b.notes.push(name.clone())
+    b.notes.len()
+}
+
+priv fn image_done(mut b: Builder, src: u64) {
+    let .Some(p) = std.mem.replace(mut b.image, .None) else { return }
+    let link: str = if b.links.is_empty() { "" } else { b.links[b.links.len() - 1u64].clone() }
+    if b.in_cell || is_web(p.src) {
+        let name: str = p.alt.trim().clone()
+        if link.is_empty() { open_link(mut b, p.src) }
+        add_text(mut b, "\u{25a3} ${if name.is_empty() { "image" } else { name }}", 0u32, src)
+        if link.is_empty() { close_link(mut b) }
+        add_text(mut b, " ", 0u32, src)
+        return
+    }
+    let gap: f32 = block_gap(b)
+    flush(mut b, gap)
+    add_item(mut b, .Picture { src: p.src.clone(), alt: p.alt.clone(), link, width: p.width }, gap, src)
+}
+
+priv fn add_heading(mut b: Builder, title: str) {
+    let id: str = match std.mem.replace(mut b.heading_id, .None) {
+        .Some(own) => own.clone(),
+        .None => {
+            let base: str = slug(title)
+            let times: u64 = 0u64
+            for i in 0u64..b.slugs.len() {
+                if b.slugs[i].0 == base {
+                    b.slugs[i].1 += 1u64
+                    times = b.slugs[i].1
+                }
+            }
+            if times == 0u64 {
+                b.slugs.push((base.clone(), 0u64))
+                base
+            } else { "$base-$times" }
+        }
+    }
+    b.doc.anchors.push(Anchor { name: id, item: b.doc.items.len() })
+    flush(mut b, if b.level <= 2u64 { 1.5f32 } else { 1.2f32 })
+}
+
+priv fn code_item(mut b: Builder, lang: str, text: str, src: u64) {
+    let gap: f32 = std.f32.max(block_gap(b), 0.5f32)
+    let end: u64 = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == '\n' || text.byte(end - 1u64) == '\r') { end -= 1u64 }
+    let from: u64 = 0u64
+    let first: bool = true
+    while first || from < end {
+        let to: u64 = from
+        let lines: u64 = 0u64
+        while to < end && lines < CODE_LINES {
+            if text.byte(to) == '\n' { lines += 1u64 }
+            to += 1u64
+        }
+        let last: u64 = if lines == CODE_LINES { to - 1u64 } else { to }
+        add_item(mut b, .Code { lang: lang.clone(), text: text[from..last].clone() }, if first { gap } else { 0.0f32 }, src)
+        from = to
+        first = false
+    }
+}
+
+/// The styles, links and pictures inside `raw`, added to the item being written.
+priv fn add_inline(mut b: Builder, raw: [u8], cell: bool, src: u64, mut inlines: md.Inlines) {
+    let holes: Vec<Hole> = []
+    let dug: str = dig(text_of(raw), b.defined, mut holes)
+    if cell { inlines.parse_cell(dug, |ev| { add_piece(mut b, ev, holes, src) }) } else { inlines.parse(dug, |ev| { add_piece(mut b, ev, holes, src) }) }
+}
+
+priv fn add_piece(mut b: Builder, ev: md.Inline, holes: Vec<Hole>, src: u64) {
+    match ev {
+        .Text { text } => add_pieces(mut b, text_of(text), holes, src),
+        .Code { text } => add_text(mut b, fill(text_of(text), holes), CODE, src),
+        .Html { text } => add_html(mut b, fill(text_of(text), holes), src),
+        .Autolink { kind, text, .. } => {
+            let shown: str = fill(text_of(text), holes)
+            open_link(mut b, match kind { .Email => "mailto:$shown", .Www => "http://$shown", _ => shown.clone() })
+            add_text(mut b, shown, 0u32, src)
+            close_link(mut b)
+        }
+        .Open { tag } => set_style(mut b, match tag { .Em => ITALIC, .Strong => BOLD, .Del => STRIKE }, true),
+        .Close { tag } => set_style(mut b, match tag { .Em => ITALIC, .Strong => BOLD, .Del => STRIKE }, false),
+        .Link { dest, .. } => open_link(mut b, fill(text_of(dest), holes)),
+        .EndLink => close_link(mut b),
+        .Image { dest, .. } => b.image = .Some(Pending { src: fill(text_of(dest), holes), alt: "", width: .None }),
+        .EndImage => image_done(mut b, src),
+        .Break { kind } => if kind is .Hard { add_text(mut b, "\n", 0u32, src) } else if !b.cur.text.is_empty() { add_text(mut b, " ", 0u32, src) },
+    }
+}
+
+/// Plain text, with the formulas and notes that were taken out of it.
+priv fn add_pieces(mut b: Builder, text: str, holes: Vec<Hole>, src: u64) {
+    if holes.is_empty() {
+        add_text(mut b, emoji(text), 0u32, src)
+        return
+    }
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let .Some(n) = hole_at(text, i, holes) else {
+            i += 1u64
+            continue
+        }
+        add_text(mut b, emoji(text[done..i].clone()), 0u32, src)
+        i += 4u64
+        done = i
+        if b.image.is_some() {
+            add_text(mut b, holes[n].raw, 0u32, src)
+        } else if holes[n].kind == "^" {
+            open_link(mut b, "#fn:${holes[n].text}")
+            let number: u64 = note_number(mut b, holes[n].text)
+            add_text(mut b, "$number", SUP, src)
+            close_link(mut b)
+        } else if holes[n].kind == "$$" || b.in_cell {
+            add_text(mut b, holes[n].text, MATH, src)
+        } else {
+            let gap: f32 = block_gap(b)
+            flush(mut b, gap)
+            b.centre += 1u64
+            add_text(mut b, holes[n].text.trim().clone(), MATH, src)
+            flush(mut b, gap)
+            b.centre -= 1u64
+        }
+    }
+    add_text(mut b, emoji(text[done..text.len()].clone()), 0u32, src)
+}
+
+/// A paragraph, or the terms and definitions written as one.
+priv fn add_paragraph(mut b: Builder, raw: [u8], tight: bool, src: u64, mut inlines: md.Inlines) {
+    if !tight {
+        flush(mut b, block_gap(b))
+        b.para = true
+    }
+    let gap: f32 = if tight { 0.28f32 } else { 0.8f32 }
+    let text: str = text_of(raw)
+    if !text.starts_with(": ") && !text.contains("\n: ") {
+        add_inline(mut b, raw, false, src, mut inlines)
+        flush(mut b, gap)
+        b.para = false
+        return
+    }
+    let defining: bool = false
+    for line in text.split("\n") {
+        if line.starts_with(": ") {
+            flush(mut b, gap)
+            if defining { let _ = b.stack.try_remove(b.stack.len() - 1u64) }
+            b.stack.push(.Indent)
+            defining = true
+            add_inline(mut b, line[2u64..line.len()], false, src, mut inlines)
+        } else if defining {
+            add_text(mut b, " ", 0u32, src)
+            add_inline(mut b, line, false, src, mut inlines)
+        } else {
+            set_style(mut b, BOLD, true)
+            add_inline(mut b, line, false, src, mut inlines)
+            set_style(mut b, BOLD, false)
+            flush(mut b, gap)
+        }
+    }
+    flush(mut b, gap)
+    if defining { let _ = b.stack.try_remove(b.stack.len() - 1u64) }
+    b.para = false
+}
+
+priv fn end_item(mut b: Builder, src: u64) {
+    flush(mut b, block_gap(b))
+    // An empty item still shows its bullet.
+    if b.marker is .Text { .. } { add_item(mut b, .Text { inline: Inline {}, level: 0u64 }, 0.28f32, src) }
+    b.marker = .None
+    let _ = b.stack.try_remove(b.stack.len() - 1u64)
+}
+
+/// The kind of alert that `text` starts with, its title, and where the rest of it starts.
+priv fn alert_of(text: str) -> Option<(Tint, str, u64)> {
+    if !text.starts_with("[!") { return .None }
+    let end: u64 = std.text.find_byte_in(text, 0u64, text.len(), '\n')
+    let name: str = std.text.ascii_upper_str(text[0u64..end].trim().clone())
+    let rest: u64 = std.num.min(end + 1u64, text.len())
+    if name == "[!NOTE]" { return .Some((.Note, "Note", rest)) }
+    if name == "[!TIP]" { return .Some((.Tip, "Tip", rest)) }
+    if name == "[!IMPORTANT]" { return .Some((.Important, "Important", rest)) }
+    if name == "[!WARNING]" { return .Some((.Warning, "Warning", rest)) }
+    if name == "[!CAUTION]" { return .Some((.Caution, "Caution", rest)) }
+    .None
+}
+
+/// The heading without the `{#id}` at its end, and the id.
+priv fn own_id(text: str) -> (str, Option<str>) {
+    if !text.ends_with("}") { return (text.clone(), .None) }
+    let at: u64 = try { text.rfind("{#")? } catch { _ => return (text.clone(), .None) }
+    let id: str = text[at + 2u64..text.len() - 1u64].clone()
+    if id.is_empty() || id.contains(" ") || id.contains("}") { return (text.clone(), .None) }
+    (text[0u64..at].trim_end().clone(), .Some(id))
+}
+
+/// Adds the blocks of `source`. With `fixed` they all say that they are there.
+priv fn add_blocks(mut b: Builder, source: str, fixed: Option<u64>) {
+    md.parse_events(source, .Gfm, |batch, mut inlines| {
+        // What the first paragraph of an alert already told.
+        let skip: u64 = 0u64
+        for i in 0u64..batch.events.len {
+            let src: u64 = fixed ?? batch.sources[i].start
+            match batch.events[i] {
+                .Quote { count } => {
+                    flush(mut b, block_gap(b))
+                    let alert: Option<(Tint, str, u64)> = if i + 1u64 < batch.events.len && batch.events[i + 1u64] is .Para { text, .. } { alert_of(text_of(text.slice(batch.text))) } else { .None }
+                    for n in 0u64..count {
+                        b.quotes += 1u64
+                        let tint: Tint = if alert is .Some(a) && n + 1u64 == count { a.0 } else { Tint.Plain }
+                        b.stack.push(.Quote { quote: b.quotes, tint })
+                    }
+                    if alert is .Some(a) {
+                        add_text(mut b, a.1, BOLD, src)
+                        flush(mut b, 0.8f32)
+                        skip = a.2
+                    }
+                }
+                .EndQuote { count } => {
+                    flush(mut b, 0.8f32)
+                    for _ in 0u64..count { let _ = b.stack.try_remove(b.stack.len() - 1u64) }
+                }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        flush(mut b, 0.28f32)
+                        let depth: u64 = 0u64
+                        for c in b.stack { if c is .List { .. } { depth += 1u64 } }
+                        b.stack.push(.List { depth })
+                    }
+                    b.para = false
+                    let depth: u64 = 0u64
+                    for c in b.stack { if c is .List { depth: n } { depth = n } }
+                    b.marker = match kind {
+                        .Ordered { start } => Marker.Text { text: "$start." },
+                        .Bullet => Marker.Text { text: if depth == 0u64 { "\u{2022}" } else if depth == 1u64 { "\u{25e6}" } else { "\u{25aa}" } },
+                    }
+                    if !(task is .None) {
+                        let at: u64 = fixed ?? std.text.find_byte_in(source, batch.sources[i].start, source.len(), '[')
+                        b.marker = .Task { done: task is .Checked, at }
+                    }
+                    b.stack.push(.Item)
+                    b.cur_src = src
+                }
+                .EndItem => end_item(mut b, src),
+                .EndList { count, .. } => {
+                    for _ in 0u64..count {
+                        end_item(mut b, src)
+                        let _ = b.stack.try_remove(b.stack.len() - 1u64)
+                    }
+                }
+                .Heading { level, text } => {
+                    flush(mut b, 0.8f32)
+                    let (title, id) = own_id(text_of(text.slice(batch.text)))
+                    b.heading_id = id
+                    b.level = level
+                    set_style(mut b, BOLD, true)
+                    add_inline(mut b, title, false, src, mut inlines)
+                    add_heading(mut b, b.cur.text.clone())
+                    set_style(mut b, BOLD, false)
+                    b.level = 0u64
+                }
+                .Para { text, .. } => {
+                    let raw: [u8] = text.slice(batch.text)
+                    if skip < raw.len { add_paragraph(mut b, raw[skip..raw.len], md.is_tight_para(batch.events, i), src, mut inlines) }
+                    skip = 0u64
+                }
+                .Rule => add_item(mut b, .Rule, 1.2f32, src),
+                .Code { info, text } => {
+                    let lang: str = text_of(info.slice(batch.text)).trim().clone()
+                    for k in 0u64..lang.len() {
+                        if lang.byte(k) == ' ' || lang.byte(k) == ',' || lang.byte(k) == '{' {
+                            lang = lang[0u64..k].clone()
+                            break
+                        }
+                    }
+                    flush(mut b, block_gap(b))
+                    code_item(mut b, lang, text_of(text.slice(batch.text)), src)
+                }
+                .Raw { text } => {
+                    add_html(mut b, text_of(text.slice(batch.text)), src)
+                    flush(mut b, block_gap(b))
+                }
+                .Table { text, layout } => add_table(mut b, batch, text.slice(batch.text), layout, src, mut inlines),
+            }
+        }
+    })
+}
+
+priv fn add_table(mut b: Builder, batch: md.Batch, text: [u8], layout: md.TableLayout, src: u64, mut inlines: md.Inlines) {
+    flush(mut b, 0.8f32)
+    b.in_cell = true
+    let aligns: Vec<Align> = []
+    let longest: Vec<Inline> = []
+    let word: Vec<str> = []
+    let head: Vec<Inline> = []
+    set_style(mut b, BOLD, true)
+    for c in layout.start..layout.end {
+        aligns.push(match batch.columns[c].align { .Center => Align.Center, .Right => Align.Right, _ => Align.Left })
+        longest.push(Inline {})
+        word.push("")
+        add_inline(mut b, batch.columns[c].cell.slice(text), true, src, mut inlines)
+        head.push(take_inline(mut b))
+    }
+    set_style(mut b, BOLD, false)
+    let table: u64 = b.doc.tables.len()
+    b.doc.tables.push(Table { aligns: move aligns, longest: move longest, word: move word })
+    add_row(mut b, table, move head, 0u64, src)
+    let at: u64 = layout.body
+    let rows: u64 = 1u64
+    let cells: Vec<md.Span> = []
+    while at < text.len {
+        let end: u64 = std.bytes.find_byte(text, at, text.len, 10u8)
+        let line: [u8] = text[at..end]
+        md.split_table_row(line, mut cells)
+        let row: Vec<Inline> = []
+        for c in 0u64..layout.end - layout.start {
+            if c < cells.len() { add_inline(mut b, cells[c].slice(line), true, src, mut inlines) }
+            row.push(take_inline(mut b))
+        }
+        add_row(mut b, table, move row, rows, src)
+        rows += 1u64
+        at = end + 1u64
+    }
+    b.in_cell = false
+}
+
+priv fn add_row(mut b: Builder, table: u64, move cells: Vec<Inline>, n: u64, src: u64) {
+    for i in 0u64..cells.len() {
+        trim_inline(mut cells[i])
+        if cells[i].text.len() > b.doc.tables[table].longest[i].text.len() {
+            b.doc.tables[table].longest[i] = Inline { text: cells[i].text.clone(), runs: cells[i].runs.clone(), links: cells[i].links.clone() }
+        }
+        for one in std.text.split_whitespace(cells[i].text) { if one.len() > b.doc.tables[table].word[i].len() { b.doc.tables[table].word[i] = one.clone() } }
+    }
+    add_item(mut b, .Row { table, cells: move cells, header: n == 0u64, odd: n % 2u64 == 1u64 }, if n == 0u64 { 0.8f32 } else { 0.0f32 }, src)
+}
