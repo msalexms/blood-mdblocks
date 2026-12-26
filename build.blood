@@ -35,6 +35,8 @@ priv struct Builder {
     notes: Vec<str> = []
     defined: Vec<str> = []
     image: Option<Pending> = .None
+    /// Where the lines of the note being read are.
+    note_lines: Vec<(u64, u64)> = []
     /// The tag whose text is not shown: `script`, `style` or `title`.
     skip: str = ""
     summary: bool = false
@@ -243,7 +245,7 @@ priv fn add_piece(mut b: Builder, ev: md.Inline, holes: Vec<Hole>, src: u64) {
     match ev {
         .Text { text } => add_pieces(mut b, text_of(text), holes, src),
         .Code { text } => add_text(mut b, fill(text_of(text), holes), CODE, src),
-        .Html { text } => add_html(mut b, fill(text_of(text), holes), src),
+        .Html { text } => add_html(mut b, fill(text_of(text), holes), src, false),
         .Autolink { kind, text, .. } => {
             let shown: str = fill(text_of(text), holes)
             open_link(mut b, match kind { .Email => "mailto:$shown", .Www => "http://$shown", _ => shown.clone() })
@@ -365,6 +367,13 @@ priv fn own_id(text: str) -> (str, Option<str>) {
     (text[0u64..at].trim_end().clone(), .Some(id))
 }
 
+/// Where the byte `at` of a note is in the source; the same outside of notes.
+priv fn in_source(lines: [(u64, u64)], at: u64) -> u64 {
+    let out: u64 = at
+    for one in lines { if one.0 <= at { out = one.1 + at - one.0 } }
+    out
+}
+
 /// Adds the blocks of `source`. With `fixed` they all say that they are there.
 priv fn add_blocks(mut b: Builder, source: str, fixed: Option<u64>) {
     md.parse_events(source, .Gfm, |batch, mut inlines| {
@@ -406,7 +415,7 @@ priv fn add_blocks(mut b: Builder, source: str, fixed: Option<u64>) {
                         .Bullet => Marker.Text { text: if depth == 0u64 { "\u{2022}" } else if depth == 1u64 { "\u{25e6}" } else { "\u{25aa}" } },
                     }
                     if !(task is .None) {
-                        let at: u64 = fixed ?? std.text.find_byte_in(source, batch.sources[i].start, source.len(), '[')
+                        let at: u64 = in_source(b.note_lines, std.text.find_byte_in(source, batch.sources[i].start, source.len(), '['))
                         b.marker = .Task { done: task is .Checked, at }
                     }
                     b.stack.push(.Item)
@@ -448,7 +457,9 @@ priv fn add_blocks(mut b: Builder, source: str, fixed: Option<u64>) {
                     code_item(mut b, lang, text_of(text.slice(batch.text)), src)
                 }
                 .Raw { text } => {
-                    add_html(mut b, text_of(text.slice(batch.text)), src)
+                    add_html(mut b, text_of(text.slice(batch.text)), src, true)
+                    // What isn't closed in its block hides nothing else.
+                    b.skip = ""
                     flush(mut b, block_gap(b))
                 }
                 .Table { text, layout } => add_table(mut b, batch, text.slice(batch.text), layout, src, mut inlines),

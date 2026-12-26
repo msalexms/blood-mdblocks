@@ -20,13 +20,13 @@
 
 ## Install
 
-Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.1.0`](https://github.com/msalexms/blood-mdblocks/tree/v0.1.0). Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.1.2`](https://github.com/msalexms/blood-mdblocks/tree/v0.1.2). Blood is pre-alpha, so expect this library to change with it.
 
 In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "mdblocks", source: .Git { url: "https://github.com/msalexms/blood-mdblocks", tag: "v0.1.1" } }
+    Dep { name: "mdblocks", source: .Git { url: "https://github.com/msalexms/blood-mdblocks", tag: "v0.1.3" } }
 ]
 ```
 

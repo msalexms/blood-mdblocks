@@ -40,7 +40,8 @@ priv fn attr(attrs: str, name: str) -> Option<str> {
 /// Whether `name` is one of the words of `list`, which has a space at each side of them.
 priv fn one_of(name: str, list: str) -> bool { !name.is_empty() && list.contains(" $name ") }
 
-priv fn add_html(mut b: Builder, html: str, src: u64) {
+/// `whole` is whether it is a block of its own, and not a tag in a paragraph.
+priv fn add_html(mut b: Builder, html: str, src: u64, whole: bool) {
     let block: bool = html.contains("\n") || b.cur.text.is_empty()
     let at: u64 = 0u64
     while at < html.len() {
@@ -57,7 +58,9 @@ priv fn add_html(mut b: Builder, html: str, src: u64) {
             add_html_text(mut b, html[open..html.len()].clone(), src)
             return
         }
-        add_tag(mut b, html[open + 1u64..end].clone(), block, src)
+        let tag: str = html[open + 1u64..end].clone()
+        // In a paragraph, someone is talking about these.
+        if !whole && one_of(tag_name(tag), " script style title ") { add_text(mut b, "<$tag>", 0u32, src) } else { add_tag(mut b, tag, block, src) }
         at = end + 1u64
     }
 }
@@ -73,6 +76,14 @@ priv fn add_html_text(mut b: Builder, text: str, src: u64) {
         } else { out.push(std.text.from_scalar(c)) }
     }
     add_text(mut b, entities(out), 0u32, src)
+}
+
+priv fn tag_name(tag: str) -> str {
+    let from: u64 = 0u64
+    while from < tag.len() && tag.byte(from) == '/' { from += 1u64 }
+    let end: u64 = from
+    while end < tag.len() && !is_space(tag.byte(end)) && tag.byte(end) != '/' { end += 1u64 }
+    std.text.ascii_lower_str(tag[from..end].clone())
 }
 
 priv fn add_tag(mut b: Builder, tag: str, block: bool, src: u64) {
