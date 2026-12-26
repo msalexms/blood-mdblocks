@@ -1,7 +1,7 @@
 /// Markdown as a flat list of blocks, ready to lay out: headings, lists, tables, code, pictures, alerts and folds.
 Package {
     name: "mdblocks"
-    version: "0.1.0"
+    version: "0.1.2"
     src: "."
     deps: [Dep { name: "md", source: .Blood }]
 }

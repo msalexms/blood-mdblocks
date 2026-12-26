@@ -187,6 +187,7 @@ pub fn parse(source: str) -> Doc {
         b.doc.anchors.push(Anchor { name: "fn:${one.name}", item: b.doc.items.len() })
         b.marker = .Text { text: "$n." }
         b.stack.push(.Item)
+        b.note_lines = one.lines.clone()
         add_blocks(mut b, one.text, .Some(one.src))
         flush(mut b, 0.8f32)
         b.marker = .None

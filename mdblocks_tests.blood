@@ -197,3 +197,34 @@ priv fn plain(source: str) -> str {
 test "the example of the readme" {
     assert plain("# T\n\n1. a\n   - b\n\n|x|y|\n|-|-|\n") == "T\n  1. a\n      \u{25e6} b\nx\ty\t\n"
 }
+
+priv fn has_text(d: Doc, what: str) -> bool {
+    for i in 0u64..d.items.len() { if d.items[i].kind is .Text { inline, .. } { if inline.text.contains(what) { return true } } }
+    false
+}
+
+test "a tag that hides its text hides nothing after its block" {
+    for source in ["The <title> tag\n\nThe rest\n", "Put it in <style> please\n\nThe rest\n", "<title>\n\nThe rest\n", "<title>gone</title>\n\nThe rest\n"] {
+        assert has_text(parse(source), "The rest")
+    }
+    assert has_text(parse("The <title> tag\n"), "The <title> tag")
+    assert !has_text(parse("<style>\n\na { gone }\n\n</style>\n"), "gone")
+}
+
+test "dollars that nothing closes don't take long" {
+    provide { std.sys.Host } {
+        for source in ["a $$b".repeat(15000), "$$b ".repeat(15000), "$$$$b ".repeat(10001), "[^".repeat(30000)] {
+            let t = std.sys.Clock.now()
+            assert parse(source).items.len() > 0
+            assert (std.sys.Clock.now() - t) / 1000000 < 1500
+        }
+    }
+}
+
+test "a task inside a note can be ticked" {
+    let source: str = "a[^n]\n\n[^n]: - [ ] one\n    - [ ] two\n\nend\n"
+    let d = parse(source)
+    let at: Vec<u64> = []
+    for i in 0u64..d.items.len() { if d.items[i].marker is .Task { at: n, .. } { at.push(n) } }
+    assert at.len() == 2 && toggle_task(source, at[0]).contains("[x] one") && toggle_task(source, at[1]).contains("[x] two")
+}
